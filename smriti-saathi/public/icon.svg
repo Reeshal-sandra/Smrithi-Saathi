@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Smriti Saathi: a cream flower on the app's deep green. Full-bleed square so
+       it also works as a maskable icon; the flower sits inside the safe zone. -->
+  <rect width="512" height="512" fill="#1f6f54"/>
+  <g fill="#fdfaf4" transform="translate(256 256)">
+    <circle r="52" cx="0" cy="-92"/>
+    <circle r="52" cx="80" cy="-46"/>
+    <circle r="52" cx="80" cy="46"/>
+    <circle r="52" cx="0" cy="92"/>
+    <circle r="52" cx="-80" cy="46"/>
+    <circle r="52" cx="-80" cy="-46"/>
+  </g>
+  <circle cx="256" cy="256" r="58" fill="#e0a526"/>
+</svg>

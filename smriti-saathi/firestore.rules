@@ -1,0 +1,167 @@
+rules_version = '2';
+
+// Smriti Saathi in a care home: who may read and write what.
+//
+// homes/{homeId}                      one care home; the id is the in-charge person's uid
+//   tablets: [uid]                    the shared tablets linked to the home
+//   residents: {familyId: name}       who a tablet shows on "who is playing?"
+// families/{familyId}                 one resident (elder) of the home
+//   caregiverUid                      the in-charge person (= the home's id)
+//   viewers: [uid], viewerNames       family members who may see this resident
+//   reminders/{reminderId}            what to remind and when      (in-charge writes)
+//   reminderStatus/{reminderId}       today's Done / Later         (tablet writes)
+//   reminderLog/{date_reminderId}     every day's answer, kept     (tablet writes)
+//   sessions/{sessionId}              one record per activity      (tablet writes)
+//   moods/{date}                      one mood per day             (tablet writes)
+//   meta/elder                        levels, ratings, last seen   (tablet writes)
+// pairCodes/{code}                    6-digit one-time code: links a tablet to the
+//                                     home, or lets a family member join one resident
+//
+// The in-charge person and family members sign in with email and password. A tablet
+// signs in anonymously (no password for anyone living in the home) and joins the home
+// with a code. Family members can only read, and only their own resident.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function family(fid) {
+      return get(/databases/$(database)/documents/families/$(fid)).data;
+    }
+    function homeTablets(hid) {
+      return get(/databases/$(database)/documents/homes/$(hid)).data.tablets;
+    }
+    function code(c) {
+      return get(/databases/$(database)/documents/pairCodes/$(c)).data;
+    }
+    function isCaregiver(fid) {
+      return signedIn() && family(fid).caregiverUid == request.auth.uid;
+    }
+    function isTablet(fid) {
+      return signedIn() && request.auth.uid in homeTablets(family(fid).caregiverUid);
+    }
+    function isViewer(fid) {
+      return signedIn() && request.auth.uid in family(fid).get('viewers', []);
+    }
+    function isMember(fid) {
+      return isCaregiver(fid) || isTablet(fid) || isViewer(fid);
+    }
+    // A list that grew by exactly the signed-in user and nothing else.
+    function addsOnlyMe(before, after) {
+      return after.hasAll(before)
+        && after.size() == before.size() + 1
+        && request.auth.uid in after
+        && !(request.auth.uid in before);
+    }
+
+    match /homes/{hid} {
+      allow get: if signedIn()
+        && (request.auth.uid == hid || request.auth.uid in resource.data.get('tablets', []));
+      allow create: if signedIn()
+        && request.auth.uid == hid
+        && request.resource.data.ownerUid == hid
+        && request.resource.data.tablets.size() == 0;
+      // The in-charge person may change the home (and remove tablets), never hand it on.
+      // A tablet may add itself, once, with the home's current tablet code, which it
+      // uses up in the same write so the code cannot link a second tablet.
+      allow update: if signedIn() && (
+        (request.auth.uid == hid && request.resource.data.ownerUid == hid)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['tablets', 'tabletCode'])
+          && addsOnlyMe(resource.data.get('tablets', []), request.resource.data.tablets)
+          && resource.data.tabletCode != null
+          && request.resource.data.tabletCode == null
+          && code(resource.data.tabletCode).kind == 'tablet'
+          && code(resource.data.tabletCode).homeId == hid
+          && code(resource.data.tabletCode).expiresAt > request.time)
+      );
+    }
+
+    match /pairCodes/{c} {
+      // Reading one code by its exact value is how a tablet or a family member finds
+      // where it belongs. Listing all codes is not allowed.
+      allow get: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.caregiverUid == request.auth.uid
+        && request.resource.data.expiresAt is timestamp
+        && ((request.resource.data.kind == 'tablet' && request.resource.data.homeId == request.auth.uid)
+          || (request.resource.data.kind == 'family'
+            && family(request.resource.data.familyId).caregiverUid == request.auth.uid));
+      allow delete: if signedIn() && resource.data.caregiverUid == request.auth.uid;
+    }
+
+    match /families/{fid} {
+      allow get: if signedIn()
+        && (resource.data.caregiverUid == request.auth.uid
+            || request.auth.uid in resource.data.get('viewers', []));
+      // "My residents": the in-charge person's, or the ones a family member joined.
+      allow list: if signedIn()
+        && (resource.data.caregiverUid == request.auth.uid
+            || request.auth.uid in resource.data.get('viewers', []));
+
+      allow create: if signedIn()
+        && request.resource.data.caregiverUid == request.auth.uid
+        && request.resource.data.viewers.size() == 0;
+
+      // The in-charge person may change the resident (and remove family members) but
+      // never hand it to someone else. A family member may add themselves, once, with
+      // the resident's current invite code, which they use up in the same write.
+      allow update: if signedIn() && (
+        (resource.data.caregiverUid == request.auth.uid
+          && request.resource.data.caregiverUid == resource.data.caregiverUid)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewers', 'viewerNames', 'inviteCode'])
+          && addsOnlyMe(resource.data.get('viewers', []), request.resource.data.viewers)
+          && request.resource.data.viewerNames.diff(resource.data.get('viewerNames', {})).affectedKeys().hasOnly([request.auth.uid])
+          && resource.data.inviteCode != null
+          && request.resource.data.inviteCode == null
+          && code(resource.data.inviteCode).kind == 'family'
+          && code(resource.data.inviteCode).familyId == fid
+          && code(resource.data.inviteCode).expiresAt > request.time)
+      );
+      allow delete: if signedIn() && resource.data.caregiverUid == request.auth.uid;
+
+      match /reminders/{rid} {
+        allow read: if isMember(fid);
+        allow write: if isCaregiver(fid)
+          && (request.resource == null
+              || (request.resource.data.time is string
+                  && request.resource.data.time.matches('^[0-2][0-9]:[0-5][0-9]$')
+                  && request.resource.data.type in ['medicine', 'water', 'activity', 'appointment']));
+      }
+
+      match /reminderStatus/{rid} {
+        allow read: if isMember(fid);
+        allow write: if isTablet(fid)
+          && request.resource.data.status in ['pending', 'taken', 'snoozed', 'missed'];
+      }
+
+      match /reminderLog/{entry} {
+        allow read: if isMember(fid);
+        allow write: if isTablet(fid)
+          && request.resource.data.status in ['pending', 'taken', 'snoozed', 'missed']
+          && request.resource.data.date is string;
+      }
+
+      match /sessions/{sid} {
+        allow read: if isMember(fid);
+        allow create, update: if isTablet(fid)
+          && request.resource.data.accuracy is number
+          && request.resource.data.accuracy >= 0
+          && request.resource.data.accuracy <= 1
+          && request.resource.data.level is int
+          && request.resource.data.level >= 1
+          && request.resource.data.level <= 5;
+      }
+
+      match /moods/{day} {
+        allow read: if isMember(fid);
+        allow write: if isTablet(fid) && request.resource.data.mood in [1, 2, 3];
+      }
+
+      match /meta/{doc} {
+        allow read: if isMember(fid);
+        allow write: if isTablet(fid);
+      }
+    }
+  }
+}
